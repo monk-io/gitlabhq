@@ -1,0 +1,3 @@
+LOAD monk/gitlab.yaml
+
+ENTRY gitlab/stack-local
