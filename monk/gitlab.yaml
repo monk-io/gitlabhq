@@ -1,0 +1,499 @@
+namespace: gitlab
+
+postgres:
+  defines: runnable
+  inherits: postgresql/base
+  metadata:
+    name: GitLab PostgreSQL
+    description: |
+      Stateful PostgreSQL database for the GitLab standalone stack. This runnable
+      inherits the catalog PostgreSQL component, keeps the database private to
+      Monk workloads, and uses generated credentials from the stack by default.
+      Inheriting production templates that need stable credentials must set
+      gitlab-postgres-password with secret("gitlab-postgres-password").
+    source: https://github.com/postgres/postgres
+    tags: gitlab, postgresql, database, stateful
+  containers:
+    postgres:
+      image: postgres
+      image-tag: <- $postgres-version
+      bash: sh /usr/local/bin/entrypoint.sh
+      restart: unless-stopped
+      paths:
+        - <- `${volume-path}/${postgres-storage-name}:/var/lib/postgresql/data`
+  variables:
+    postgres-version:
+      type: string
+      value: "16"
+      description: Public PostgreSQL Docker image tag used for GitLab metadata storage.
+    postgres-storage-name:
+      type: string
+      value: gitlab-postgres
+      description: Monk volume subdirectory used for durable PostgreSQL data.
+    db_user:
+      type: string
+      env: POSTGRES_USER
+      value: gitlab
+      description: PostgreSQL superuser created for GitLab database access.
+    db_name:
+      type: string
+      env: POSTGRES_DB
+      value: gitlabhq_production
+      description: PostgreSQL database name used by GitLab.
+    db_pass:
+      type: string
+      env: POSTGRES_PASSWORD
+      value: <- $gitlab-postgres-password
+      description: Sensitive PostgreSQL password supplied by the stack. Inheriting templates that need stable credentials must set this through secret("gitlab-postgres-password").
+    stack-gitlab-postgres-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive shared PostgreSQL password override supplied by a stack group. Standalone runnable use falls back to a generated value.
+    gitlab-postgres-password:
+      type: string
+      value: <- $stack-gitlab-postgres-password
+      description: Sensitive generated PostgreSQL password fallback for standalone runnable use. Stack deployments override this with one shared generated value.
+  services:
+    postgres:
+      description: Private PostgreSQL TCP endpoint consumed by the GitLab application.
+      container: postgres
+      protocol: tcp
+      port: 5432
+  checks:
+    readiness:
+      attempts: 30
+      initialDelay: 5
+      period: 5
+      code: <- `exec("postgres", "pg_isready", "-U", "${db_user}") contains?("accepting connections")`
+  volumes:
+    postgres-data:
+      kind: local
+
+postgres-local:
+  defines: runnable
+  inherits: gitlab/postgres
+  metadata:
+    name: GitLab PostgreSQL Local
+    description: |
+      Local verification PostgreSQL flavor for the GitLab standalone stack. It
+      uses a separate Monk volume path so local smoke tests do not share state
+      with the production-intended stack.
+    source: https://github.com/postgres/postgres
+    tags: gitlab, postgresql, database, local
+  variables:
+    postgres-storage-name:
+      type: string
+      value: gitlab-postgres-local
+      description: Monk volume subdirectory used for local PostgreSQL test data.
+
+redis:
+  defines: runnable
+  inherits: redis/base
+  metadata:
+    name: GitLab Redis
+    description: |
+      Stateful Redis service for GitLab cache, sessions, and background job queue
+      data. Redis stays private to Monk workloads and uses generated credentials
+      from the stack by default. Inheriting production templates that need stable
+      credentials must set gitlab-redis-password with secret("gitlab-redis-password").
+    source: https://github.com/redis/redis
+    tags: gitlab, redis, cache, queue, stateful
+  containers:
+    redis:
+      image: redis
+      image-tag: <- $redis-image-tag
+      bash: sh -c 'exec redis-server --appendonly "$REDIS_APPENDONLY" --protected-mode "$REDIS_PROTECTED_MODE" --requirepass "$REDIS_PASSWORD"'
+      restart: unless-stopped
+      paths:
+        - <- `${volume-path}/${storage-volume-name}:/data`
+  variables:
+    redis-image-tag:
+      type: string
+      value: 8.0-alpine
+      description: Public Redis Docker image tag used for GitLab cache and queue storage.
+    storage-volume-name:
+      type: string
+      value: gitlab-redis
+      description: Monk volume subdirectory used for durable Redis data.
+    redis-port:
+      type: int
+      env: REDIS_PORT
+      value: 6379
+      description: Redis TCP port inside the container and Monk network.
+    redis-password:
+      type: string
+      env: REDIS_PASSWORD
+      value: <- $gitlab-redis-password
+      description: Sensitive Redis AUTH password supplied by the stack. Inheriting templates that need stable credentials must set this through secret("gitlab-redis-password").
+    stack-gitlab-redis-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive shared Redis password override supplied by a stack group. Standalone runnable use falls back to a generated value.
+    gitlab-redis-password:
+      type: string
+      value: <- $stack-gitlab-redis-password
+      description: Sensitive generated Redis password fallback for standalone runnable use. Stack deployments override this with one shared generated value.
+    redis-appendonly:
+      type: string
+      env: REDIS_APPENDONLY
+      value: "yes"
+      description: Enables Redis append-only persistence for queue and cache durability.
+    redis-protected-mode:
+      type: string
+      env: REDIS_PROTECTED_MODE
+      value: "no"
+      description: Redis protected-mode setting for private Monk network operation.
+  services:
+    redis:
+      description: Private Redis TCP endpoint consumed by the GitLab application.
+      container: redis
+      protocol: tcp
+      port: <- $redis-port
+
+redis-local:
+  defines: runnable
+  inherits: gitlab/redis
+  metadata:
+    name: GitLab Redis Local
+    description: |
+      Local verification Redis flavor for the GitLab standalone stack. It uses a
+      separate Monk volume path so local smoke tests do not share state with the
+      production-intended stack.
+    source: https://github.com/redis/redis
+    tags: gitlab, redis, cache, queue, local
+  variables:
+    storage-volume-name:
+      type: string
+      value: gitlab-redis-local
+      description: Monk volume subdirectory used for local Redis test data.
+
+server-base:
+  defines: runnable
+  metadata:
+    name: GitLab CE Base
+    description: |
+      Shared GitLab CE Omnibus runnable for standalone Monk stacks. It expects
+      PostgreSQL and Redis connections, stores GitLab configuration, repositories,
+      uploads, and logs on Monk volumes, and disables bundled PostgreSQL and Redis
+      so stateful dependencies are managed as separate Monk runnables.
+    source: https://github.com/gitlabhq/gitlabhq
+    website: https://about.gitlab.com/
+    tags: gitlab, rails, source-control, ci, omnibus
+  containers:
+    app:
+      image: gitlab/gitlab-ce
+      image-tag: <- $gitlab-image-tag
+      memory: <- $gitlab-memory-limit
+      shm-size: 268435456
+      restart: unless-stopped
+      mounted-volumes:
+        gitlab-data:
+          path: /var/opt/gitlab
+      paths:
+        - <- `${volume-path}/${gitlab-storage-name}/config:/etc/gitlab`
+        - <- `${volume-path}/${gitlab-storage-name}/logs:/var/log/gitlab`
+  volumes:
+    gitlab-data:
+      kind: local
+      name: <- $gitlab-data-volume-name
+      size: 20
+      path: /var/opt/gitlab
+  connections:
+    postgres:
+      target: gitlab/postgres
+      service: postgres
+    redis:
+      target: gitlab/redis
+      service: redis
+  depends:
+    wait-for:
+      runnables:
+        - gitlab/postgres
+        - gitlab/redis
+      timeout: 180
+  variables:
+    gitlab-image-tag:
+      type: string
+      value: 18.6.2-ce.0
+      description: Public gitlab/gitlab-ce Docker image tag to run.
+    gitlab-memory-limit:
+      type: int
+      value: 8589934592
+      description: Memory limit in bytes for the GitLab Omnibus container. GitLab migrations need several gigabytes during first boot.
+    gitlab-storage-name:
+      type: string
+      value: gitlab
+      description: Monk volume subdirectory used for GitLab configuration and logs.
+    gitlab-data-volume-name:
+      type: string
+      value: gitlab-data
+      description: Monk-managed local volume name used for durable GitLab application data, repositories, and uploads.
+    gitlab-external-url:
+      type: string
+      env: GITLAB_EXTERNAL_URL
+      value: <- $stack-gitlab-external-url
+      description: Canonical external URL GitLab uses when generating links. Inheriting production templates should set this to the ingress HTTPS host.
+    gitlab-ssh-port:
+      type: int
+      env: GITLAB_SSH_PORT
+      value: 2222
+      description: External SSH port GitLab advertises for repository SSH clone URLs.
+    gitlab-root-password:
+      type: string
+      env: GITLAB_ROOT_PASSWORD
+      value: <- $stack-gitlab-root-password
+      description: Sensitive initial root password supplied by the stack. Stack deployments override this with one shared generated value. Inheriting templates that need stable credentials must set this through secret("gitlab-root-password").
+    gitlab-postgres-host:
+      type: string
+      env: GITLAB_POSTGRES_HOST
+      value: <- connection-hostname("postgres")
+      description: PostgreSQL hostname resolved from the Monk connection.
+    gitlab-postgres-port:
+      type: int
+      env: GITLAB_POSTGRES_PORT
+      value: <- connection-port("postgres")
+      description: PostgreSQL port resolved from the Monk connection.
+    gitlab-postgres-database:
+      type: string
+      env: GITLAB_POSTGRES_DATABASE
+      value: gitlabhq_production
+      description: PostgreSQL database name GitLab uses for metadata.
+    gitlab-postgres-user:
+      type: string
+      env: GITLAB_POSTGRES_USER
+      value: gitlab
+      description: PostgreSQL user GitLab uses for metadata database access.
+    gitlab-postgres-password:
+      type: string
+      env: GITLAB_POSTGRES_PASSWORD
+      value: <- $stack-gitlab-postgres-password
+      description: Sensitive PostgreSQL password supplied by the stack. Stack deployments override this with one shared generated value. Inheriting templates that need stable credentials must set this through secret("gitlab-postgres-password").
+    gitlab-redis-host:
+      type: string
+      env: GITLAB_REDIS_HOST
+      value: <- connection-hostname("redis")
+      description: Redis hostname resolved from the Monk connection.
+    gitlab-redis-port:
+      type: int
+      env: GITLAB_REDIS_PORT
+      value: <- connection-port("redis")
+      description: Redis port resolved from the Monk connection.
+    gitlab-redis-password:
+      type: string
+      env: GITLAB_REDIS_PASSWORD
+      value: <- $stack-gitlab-redis-password
+      description: Sensitive Redis AUTH password supplied by the stack. Stack deployments override this with one shared generated value. Inheriting templates that need stable credentials must set this through secret("gitlab-redis-password").
+    stack-gitlab-root-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive shared GitLab root password override supplied by a stack group. Standalone runnable use falls back to a generated value.
+    stack-gitlab-postgres-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive shared PostgreSQL password override supplied by a stack group. Standalone runnable use falls back to a generated value.
+    stack-gitlab-redis-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive shared Redis password override supplied by a stack group. Standalone runnable use falls back to a generated value.
+    stack-gitlab-external-url:
+      type: string
+      value: http://gitlab.local
+      description: Canonical external URL override supplied by a stack group.
+    gitlab-omnibus-config:
+      type: string
+      env: GITLAB_OMNIBUS_CONFIG
+      description: GitLab Omnibus Ruby configuration generated from Monk connection and stack variables.
+      value: |
+        external_url ENV.fetch('GITLAB_EXTERNAL_URL')
+
+        postgresql['enable'] = false
+        redis['enable'] = false
+        prometheus_monitoring['enable'] = false
+        alertmanager['enable'] = false
+        gitlab_exporter['enable'] = false
+        gitlab_kas['enable'] = false
+        gitlab_pages['enable'] = false
+        mattermost['enable'] = false
+        node_exporter['enable'] = false
+        postgres_exporter['enable'] = false
+        registry['enable'] = false
+        redis_exporter['enable'] = false
+
+        nginx['listen_port'] = 80
+        nginx['listen_https'] = false
+
+        puma['worker_processes'] = 0
+        sidekiq['max_concurrency'] = 2
+
+        gitlab_rails['gitlab_shell_ssh_port'] = ENV.fetch('GITLAB_SSH_PORT').to_i
+        gitlab_rails['initial_root_password'] = ENV.fetch('GITLAB_ROOT_PASSWORD')
+
+        gitlab_rails['db_adapter'] = 'postgresql'
+        gitlab_rails['db_encoding'] = 'unicode'
+        gitlab_rails['db_host'] = ENV.fetch('GITLAB_POSTGRES_HOST')
+        gitlab_rails['db_port'] = ENV.fetch('GITLAB_POSTGRES_PORT').to_i
+        gitlab_rails['db_database'] = ENV.fetch('GITLAB_POSTGRES_DATABASE')
+        gitlab_rails['db_username'] = ENV.fetch('GITLAB_POSTGRES_USER')
+        gitlab_rails['db_password'] = ENV.fetch('GITLAB_POSTGRES_PASSWORD')
+
+        gitlab_rails['redis_host'] = ENV.fetch('GITLAB_REDIS_HOST')
+        gitlab_rails['redis_port'] = ENV.fetch('GITLAB_REDIS_PORT').to_i
+        gitlab_rails['redis_password'] = ENV.fetch('GITLAB_REDIS_PASSWORD')
+  checks:
+    readiness:
+      attempts: 120
+      initialDelay: 120
+      period: 10
+      code: exec("app", "/bin/bash", "-lc", "curl -fsS http://127.0.0.1/-/health") contains?("GitLab OK")
+
+server:
+  defines: runnable
+  inherits: gitlab/server-base
+  metadata:
+    name: GitLab CE
+    description: |
+      Production-intended GitLab CE runnable for the standalone stack. The HTTP
+      service is exposed through Monk ingress only. PostgreSQL and Redis remain
+      private Monk services, and GitLab state is stored on Monk volumes.
+    source: https://github.com/gitlabhq/gitlabhq
+    website: https://about.gitlab.com/
+    tags: gitlab, rails, source-control, ci, production
+  services:
+    http:
+      description: Authenticated GitLab web UI and API exposed through production ingress.
+      container: app
+      protocol: tcp
+      port: 80
+      ingress-routes:
+        web:
+          path-prefix: /
+
+server-local:
+  defines: runnable
+  inherits: gitlab/server-base
+  metadata:
+    name: GitLab CE Local
+    description: |
+      Local verification GitLab CE runnable. It uses local PostgreSQL and Redis
+      flavors, publishes GitLab HTTP on a non-privileged host port, and avoids
+      ingress because ingress does not work on local Monk targets.
+    source: https://github.com/gitlabhq/gitlabhq
+    website: https://about.gitlab.com/
+    tags: gitlab, rails, source-control, ci, local
+  connections:
+    postgres:
+      target: gitlab/postgres-local
+      service: postgres
+    redis:
+      target: gitlab/redis-local
+      service: redis
+  depends:
+    wait-for:
+      runnables:
+        - gitlab/postgres-local
+        - gitlab/redis-local
+      timeout: 180
+  variables:
+    gitlab-storage-name:
+      type: string
+      value: gitlab-local
+      description: Monk volume subdirectory used for local GitLab configuration and logs.
+    gitlab-data-volume-name:
+      type: string
+      value: gitlab-data-local
+      description: Monk-managed local volume name used for local GitLab application data, repositories, and uploads.
+    gitlab-external-url:
+      type: string
+      env: GITLAB_EXTERNAL_URL
+      value: <- $stack-gitlab-external-url
+      description: Canonical external URL used by the local verification flavor.
+    gitlab-local-http-port:
+      type: int
+      value: <- $stack-gitlab-local-http-port
+      description: Non-privileged host port used for local HTTP smoke tests.
+    stack-gitlab-external-url:
+      type: string
+      value: http://localhost
+      description: Canonical external URL override for the local verification flavor.
+    stack-gitlab-local-http-port:
+      type: int
+      value: 8080
+      description: Host port override for the local verification flavor.
+  services:
+    http:
+      description: Local GitLab web UI and API endpoint published for external smoke tests.
+      container: app
+      protocol: tcp
+      port: 80
+      publish: true
+      host-port: <- $gitlab-local-http-port
+
+stack:
+  defines: process-group
+  metadata:
+    name: GitLab Standalone Stack
+    description: |
+      Secure production-intended GitLab CE standalone stack with separate
+      PostgreSQL and Redis stateful dependencies. The web service uses Monk
+      ingress, dependency services stay private, and generated per-deploy
+      credentials avoid default passwords. Inheriting production templates that
+      need stable credentials must set sensitive variables through secret(...).
+    source: https://github.com/gitlabhq/gitlabhq
+    tags: gitlab, standalone, postgresql, redis, production
+  runnable-list:
+    - gitlab/postgres
+    - gitlab/redis
+    - gitlab/server
+  variables:
+    stack-gitlab-root-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive generated initial root password. Inheriting templates that need stable credentials must set this through secret("gitlab-root-password").
+    stack-gitlab-postgres-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive generated PostgreSQL password shared by GitLab and PostgreSQL. Inheriting templates that need stable credentials must set this through secret("gitlab-postgres-password").
+    stack-gitlab-redis-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive generated Redis password shared by GitLab and Redis. Inheriting templates that need stable credentials must set this through secret("gitlab-redis-password").
+    stack-gitlab-external-url:
+      type: string
+      value: http://gitlab.local
+      description: Canonical external URL for GitLab. Set this to the production ingress HTTPS URL when deploying to a real cluster.
+
+stack-local:
+  defines: process-group
+  metadata:
+    name: GitLab Standalone Local Stack
+    description: |
+      Local verification flavor of the GitLab standalone stack. It uses separate
+      local PostgreSQL, Redis, and GitLab volumes, publishes HTTP on a
+      non-privileged host port, and avoids ingress for local deployment.
+    source: https://github.com/gitlabhq/gitlabhq
+    tags: gitlab, standalone, postgresql, redis, local
+  runnable-list:
+    - gitlab/postgres-local
+    - gitlab/redis-local
+    - gitlab/server-local
+  variables:
+    stack-gitlab-root-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive generated initial root password for local verification. Inheriting templates that need stable credentials must set this through secret("gitlab-root-password").
+    stack-gitlab-postgres-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive generated PostgreSQL password shared by local GitLab and PostgreSQL. Inheriting templates that need stable credentials must set this through secret("gitlab-postgres-password").
+    stack-gitlab-redis-password:
+      type: string
+      value: <- random-uuid
+      description: Sensitive generated Redis password shared by local GitLab and Redis. Inheriting templates that need stable credentials must set this through secret("gitlab-redis-password").
+    stack-gitlab-external-url:
+      type: string
+      value: http://localhost
+      description: Canonical external URL used by the local verification flavor.
+    stack-gitlab-local-http-port:
+      type: int
+      value: 8080
+      description: Non-privileged host port used for local HTTP smoke tests.
