@@ -36,7 +36,7 @@ require (
 	gitlab.com/gitlab-org/orbit/knowledge-graph/clients/gkgpb v0.28.0
 	go.uber.org/goleak v1.3.0
 	gocloud.dev v0.44.1-0.20260129180240-def8b132c64a
-	golang.org/x/image v0.39.0
+	golang.org/x/image v0.41.0
 	golang.org/x/oauth2 v0.36.0
 	google.golang.org/grpc v1.81.0
 	google.golang.org/protobuf v1.36.11
